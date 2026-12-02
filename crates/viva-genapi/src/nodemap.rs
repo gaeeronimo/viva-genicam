@@ -793,11 +793,11 @@ impl NodeMap {
         }
         if let Some(ref pv) = node.pvalue {
             let pv = pv.clone();
-            return self.get_float(&pv, io);
+            return self.get_float_delegate(&pv, io);
         }
         if let Some(indexed) = &node.indexed {
             return match self.indexed_value(name, indexed, io)? {
-                (_, IndexedSrc::FromNode(target)) => self.get_float(target, io),
+                (_, IndexedSrc::FromNode(target)) => self.get_float_delegate(target, io),
                 (slot, IndexedSrc::Literal(start)) => Ok(indexed
                     .written
                     .borrow()
@@ -869,13 +869,13 @@ impl NodeMap {
         }
         if let Some(ref pv) = node.pvalue {
             let pv = pv.clone();
-            return self.set_float(&pv, value, io);
+            return self.set_float_delegate(&pv, value, io);
         }
         if let Some(indexed) = &node.indexed {
             match self.indexed_value(name, indexed, io)? {
                 (_, IndexedSrc::FromNode(target)) => {
                     let target = target.clone();
-                    return self.set_float(&target, value, io);
+                    return self.set_float_delegate(&target, value, io);
                 }
                 (slot, IndexedSrc::Literal(_)) => {
                     debug!(node = %name, ?slot, value, "write indexed constant");
@@ -1664,6 +1664,69 @@ impl NodeMap {
                 "an Integer",
             )),
             None => Err(GenApiError::NodeNotFound(name.to_string())),
+        }
+    }
+
+    /// Read the node a Float's `<pValue>` (or indexed value) names.
+    fn get_float_delegate(&self, target: &str, io: &dyn RegisterIo) -> Result<f64, GenApiError> {
+        match self.nodes.get(target) {
+            Some(Node::Integer(_)) => self.get_integer(target, io).map(|v| v as f64),
+            Some(Node::Enum(_)) => self.get_enum_numeric(target, io).map(|v| v as f64),
+            _ => self.get_float(target, io),
+        }
+    }
+
+    /// Write through a Float's `<pValue>` (or indexed value); an `IInteger`
+    /// target is rounded to its nearest permitted increment, and an
+    /// enumeration target is rounded to its declared entry value.
+    fn set_float_delegate(
+        &mut self,
+        target: &str,
+        value: f64,
+        io: &dyn RegisterIo,
+    ) -> Result<(), GenApiError> {
+        match self.nodes.get(target) {
+            Some(Node::Integer(_)) => {
+                let rounded = round_to_i64(target, value)?;
+                let mut stack = HashSet::new();
+                let mut bound = |which| -> Result<Option<i64>, GenApiError> {
+                    self.limit(target, which, io, &mut stack)?
+                        .map(|v| sk_to_i64(target, v))
+                        .transpose()
+                };
+                let (min, max, inc) = (bound(Limit::Min)?, bound(Limit::Max)?, bound(Limit::Inc)?);
+                let rounded = if let Some(inc) = inc
+                    && inc > 1
+                    && min.is_none_or(|min| rounded >= min)
+                    && max.is_none_or(|max| rounded <= max)
+                {
+                    let base = i128::from(min.unwrap_or(0));
+                    let step = i128::from(inc);
+                    let offset = i128::from(rounded) - base;
+                    let lower = base + offset.div_euclid(step) * step;
+                    let remainder = offset.rem_euclid(step) as f64 + (value - rounded as f64);
+                    let upper = lower + step;
+                    let halfway = inc as f64 / 2.0;
+                    let choose_upper =
+                        remainder > halfway || (remainder == halfway && upper.abs() < lower.abs());
+                    let nearest = if lower < i128::from(i64::MIN)
+                        || (choose_upper && upper <= i128::from(max.unwrap_or(i64::MAX)))
+                    {
+                        upper
+                    } else {
+                        lower
+                    };
+                    i64::try_from(nearest).expect("nearest increment is in the i64 range")
+                } else {
+                    rounded
+                };
+                self.set_integer(target, rounded, io)
+            }
+            Some(Node::Enum(_)) => {
+                let rounded = round_to_i64(target, value)?;
+                self.set_enum_numeric(target, rounded, io)
+            }
+            _ => self.set_float(target, value, io),
         }
     }
 
@@ -2483,6 +2546,19 @@ impl NodeMap {
             node: name.to_string(),
             entry,
         })
+    }
+
+    fn set_enum_numeric(
+        &mut self,
+        name: &str,
+        value: i64,
+        io: &dyn RegisterIo,
+    ) -> Result<(), GenApiError> {
+        let entry = {
+            let node = self.get_enum_node(name)?;
+            self.lookup_enum_entry(node, value, io)?
+        };
+        self.set_enum(name, &entry, io)
     }
 
     /// Forget `name`'s cached value — and that of every node it takes its

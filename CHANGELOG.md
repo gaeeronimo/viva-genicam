@@ -10,6 +10,10 @@ release opens with what to read before upgrading.
 
 ## [Unreleased]
 
+- Fix Float features delegating to Integer or Enumeration nodes: reads return
+  their numeric values, and writes honor integer increments and valid enum
+  entries.
+
 ## Releases
 
 | Series | Releases | File |

@@ -1289,3 +1289,174 @@ fn an_embedded_intswissknife_is_an_address_term() {
     );
     assert!(nodemap.skipped().is_empty(), "{:?}", nodemap.skipped());
 }
+
+// ── Float delegating to an Integer ─────────────────────────────────────────
+
+/// The Basler `vm1_imx540c` exposure-time chain, addresses shortened: the
+/// `ExposureTime` Float delegates through a second Float to an `<Integer>`
+/// with dynamic bounds. The schema's `pValue_PolyFloat` keyref targets
+/// `PolyFloatKey`, which includes `Integer`, so this chain is schema-conforming.
+const FLOAT_OVER_INTEGER_XML: &str = r#"
+    <RegisterDescription SchemaMajorVersion="1" SchemaMinorVersion="1" SchemaSubMinorVersion="0">
+        <Float Name="ExposureTime">
+            <pAlias>ExposureTimeInt</pAlias>
+            <pValue>ExposureTimeFloat</pValue>
+            <Unit>us</Unit>
+        </Float>
+        <Float Name="ExposureTimeFloat"><pValue>ExposureTimeInt</pValue></Float>
+        <Integer Name="ExposureTimeInt">
+            <pValue>ExposureTimeReg</pValue>
+            <pMin>ExposureTimeMinReg</pMin>
+            <pMax>ExposureTimeMaxReg</pMax>
+            <Inc>1</Inc>
+        </Integer>
+        <IntReg Name="ExposureTimeReg">
+            <Address>0x2000</Address><Length>4</Length><AccessMode>RW</AccessMode>
+            <Sign>Unsigned</Sign><Endianess>BigEndian</Endianess>
+        </IntReg>
+        <IntReg Name="ExposureTimeMinReg">
+            <Address>0x2004</Address><Length>4</Length><AccessMode>RO</AccessMode>
+            <Sign>Unsigned</Sign><Endianess>BigEndian</Endianess>
+        </IntReg>
+        <IntReg Name="ExposureTimeMaxReg">
+            <Address>0x2008</Address><Length>4</Length><AccessMode>RO</AccessMode>
+            <Sign>Unsigned</Sign><Endianess>BigEndian</Endianess>
+        </IntReg>
+    </RegisterDescription>
+"#;
+
+fn float_over_integer() -> (NodeMap, MemIo) {
+    let io = MemIo::with(&[
+        (0x2000, be32(5000)),
+        (0x2004, be32(10)),
+        (0x2008, be32(1_000_000)),
+    ]);
+    (nodemap(FLOAT_OVER_INTEGER_XML), io)
+}
+
+#[test]
+fn a_float_reads_through_a_pvalue_chain_ending_in_an_integer() {
+    let (map, io) = float_over_integer();
+    assert_eq!(map.get_float("ExposureTime", &io).unwrap(), 5000.0);
+}
+
+#[test]
+fn a_float_writes_through_to_an_integer_rounding_to_the_nearest() {
+    let (mut map, io) = float_over_integer();
+    map.set_float("ExposureTime", 1234.6, &io).unwrap();
+    assert_eq!(io.writes_to(0x2000), vec![be32(1235)]);
+    assert_eq!(map.get_float("ExposureTime", &io).unwrap(), 1235.0);
+}
+
+#[test]
+fn a_float_over_an_integer_honours_the_integer_bounds() {
+    let (mut map, io) = float_over_integer();
+    assert!(matches!(
+        map.set_float("ExposureTime", 5.0, &io),
+        Err(GenApiError::Range { .. })
+    ));
+    assert!(io.writes_to(0x2000).is_empty());
+}
+
+#[test]
+fn feature_state_of_a_float_over_an_integer_reports_value_and_range() {
+    let (map, io) = float_over_integer();
+    let state = map.feature_state("ExposureTime", &io).unwrap();
+    assert_eq!(state.value, FeatureValue::Float(5000.0));
+    assert_eq!(
+        state.range,
+        Some(ValueRange {
+            min: 10.0,
+            max: 1_000_000.0,
+            inc: None
+        })
+    );
+    assert_eq!(state.unit.as_deref(), Some("us"));
+}
+
+#[test]
+fn a_float_converter_rounds_to_the_integer_increment() {
+    let xml = r#"
+        <RegisterDescription SchemaMajorVersion="1" SchemaMinorVersion="1" SchemaSubMinorVersion="0">
+            <Float Name="Scaling"><pValue>ScalingConverter</pValue></Float>
+            <Converter Name="ScalingConverter">
+                <FormulaTo>FROM*65536.0</FormulaTo><FormulaFrom>TO/65536.0</FormulaFrom>
+                <pValue>ScalingFloat</pValue>
+            </Converter>
+            <Float Name="ScalingFloat"><pValue>ScalingInteger</pValue></Float>
+            <Integer Name="ScalingInteger">
+                <pValue>ScalingReg</pValue><Min>65536</Min><Max>183500</Max><Inc>64</Inc>
+            </Integer>
+            <IntReg Name="ScalingReg">
+                <Address>0x2000</Address><Length>4</Length><AccessMode>RW</AccessMode>
+                <Sign>Unsigned</Sign><Endianess>BigEndian</Endianess>
+            </IntReg>
+        </RegisterDescription>
+    "#;
+    let mut map = nodemap(xml);
+    let io = MemIo::with(&[(0x2000, be32(65536))]);
+    for (value, raw) in [
+        (1.0, 65536),
+        (2.0, 131072),
+        (2.5, 163840),
+        (1.6, 104832),
+        (2.4, 157312),
+        (2.6, 170368),
+        (183500.0 / 65536.0, 183488),
+    ] {
+        map.set_float("Scaling", value, &io).unwrap();
+        assert_eq!(
+            map.get_float("Scaling", &io).unwrap(),
+            f64::from(raw) / 65536.0
+        );
+    }
+    assert!(map.set_float("Scaling", 3.0, &io).is_err());
+    assert!(map.set_integer("ScalingInteger", 104858, &io).is_err());
+}
+
+#[test]
+fn float_over_integer_uses_dynamic_increment_and_offset_without_double_rounding() {
+    let xml = r#"
+        <RegisterDescription SchemaMajorVersion="1" SchemaMinorVersion="1" SchemaSubMinorVersion="0">
+            <Float Name="Feature"><pValue>Raw</pValue></Float>
+            <Integer Name="Raw"><Value>-7</Value><pMin>Min</pMin><Max>29</Max><pInc>Inc</pInc></Integer>
+            <Integer Name="Min"><Value>-7</Value></Integer>
+            <Integer Name="Inc"><Value>10</Value></Integer>
+        </RegisterDescription>
+    "#;
+    let mut map = nodemap(xml);
+    let io = MemIo::default();
+    for (value, expected) in [(7.99, 3), (8.0, 3), (8.01, 13), (-2.0, 3), (29.0, 23)] {
+        map.set_float("Feature", value, &io).unwrap();
+        assert_eq!(map.get_integer("Raw", &io).unwrap(), expected);
+    }
+    map.set_integer("Inc", 4, &io).unwrap();
+    map.set_float("Feature", 2.6, &io).unwrap();
+    assert_eq!(map.get_integer("Raw", &io).unwrap(), 1);
+    assert!(map.set_float("Feature", -8.0, &io).is_err());
+}
+
+#[test]
+fn a_float_can_delegate_to_an_enumeration_value() {
+    let xml = r#"
+        <RegisterDescription SchemaMajorVersion="1" SchemaMinorVersion="1" SchemaSubMinorVersion="0">
+            <Float Name="LevelFloat"><pValue>LevelEnum</pValue></Float>
+            <Enumeration Name="LevelEnum">
+                <EnumEntry Name="Low"><Value>1</Value></EnumEntry>
+                <EnumEntry Name="High"><Value>4</Value></EnumEntry>
+                <Value>1</Value>
+            </Enumeration>
+        </RegisterDescription>
+    "#;
+    let mut map = nodemap(xml);
+    let io = MemIo::default();
+
+    assert_eq!(map.get_float("LevelFloat", &io).unwrap(), 1.0);
+    map.set_float("LevelFloat", 3.7, &io).unwrap();
+    assert_eq!(map.get_float("LevelFloat", &io).unwrap(), 4.0);
+    assert!(matches!(
+        map.set_float("LevelFloat", 2.0, &io),
+        Err(GenApiError::EnumValueUnknown { value: 2, .. })
+    ));
+    assert_eq!(map.get_float("LevelFloat", &io).unwrap(), 4.0);
+}
